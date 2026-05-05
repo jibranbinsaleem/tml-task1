@@ -3,11 +3,12 @@ import requests
 from pathlib import Path
 import os
 api_key = os.getenv("API_KEY")
+print(api_key)
 # ── config ────────────────────────────────────────────────────────────────────
 BASE       = Path(__file__).parent
 OUTPUT_CSV = BASE / "submission.csv"
 BASE_URL   = "http://34.63.153.158"   # DO NOT CHANGE
-API_KEY    = api_key  
+API_KEY    = "2204ff1285794c2c680f6d968820b9ff"  
 TASK_ID    = "01-mia"                 # DO NOT CHANGE
 
 # ── submit ────────────────────────────────────────────────────────────────────

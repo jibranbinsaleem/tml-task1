@@ -1,10 +1,12 @@
 import os
 import sys
 import torch
-import pandas as pd
+
+import requests
+import argparse
 import numpy as np
-import site
-import subprocess
+import torch.nn as nn
+import torch.nn.functional as F
 
 # ── Install missing packages ──────────────────────────────────────────────────
 user_site = site.getusersitepackages()
@@ -22,164 +24,222 @@ def install_if_missing(package):
 
 install_if_missing('sklearn')
 install_if_missing('pandas')
+install_if_missing('torch')
 
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import roc_curve
+import pandas as pd
 from pathlib import Path
-from torch.utils.data import Dataset, DataLoader
+from scipy.stats import norm
+from sklearn.metrics import roc_curve
+from torch.utils.data import Dataset, DataLoader, Subset
 from torchvision.models import resnet18
 import torchvision.transforms as transforms
-import torch.nn.functional as F
 
-# ── Config ────────────────────────────────────────────────────────────────────
+# ── config ────────────────────────────────────────────────────────────────────
 BASE       = Path(__file__).parent
 PUB_PATH   = BASE / "pub.pt"
 PRIV_PATH  = BASE / "priv.pt"
 MODEL_PATH = BASE / "model.pt"
 OUTPUT_CSV = BASE / "submission.csv"
-BATCH_SIZE = 128
 
-# ── Dataset Classes ───────────────────────────────────────────────────────────
+BASE_URL = "http://34.63.153.158"  # DO NOT CHANGE
+API_KEY  = "YOUR_API_KEY_HERE"
+TASK_ID  = "01-mia"               # DO NOT CHANGE
+
+NUM_REFS        = 4
+TRAIN_EPOCHS    = 30
+POPULATION_FRAC = 0.25
+BATCH           = 64
+LR              = 1e-5
+
+# ── dataset classes (keep original names for torch.load compatibility) ────────
 class TaskDataset(Dataset):
     def __init__(self, transform=None):
-        self.ids = []; self.imgs = []; self.labels = []
+        self.ids       = []
+        self.imgs      = []
+        self.labels    = []
         self.transform = transform
+
     def __getitem__(self, index):
-        id_ = self.ids[index]
-        img = self.imgs[index]
-        if self.transform is not None: img = self.transform(img)
-        return id_, img, self.labels[index]
-    def __len__(self): return len(self.ids)
+        id_   = self.ids[index]
+        img   = self.imgs[index]
+        if self.transform is not None:
+            img = self.transform(img)
+        label = self.labels[index]
+        return id_, img, label
+
+    def __len__(self):
+        return len(self.ids)
+
 
 class MembershipDataset(TaskDataset):
     def __init__(self, transform=None):
         super().__init__(transform)
         self.membership = []
+
     def __getitem__(self, index):
         id_, img, label = super().__getitem__(index)
         return id_, img, label, self.membership[index]
 
-def collate_drop_membership(batch):
-    ids    = torch.stack([torch.tensor(b[0]) if not isinstance(b[0], torch.Tensor) else b[0] for b in batch])
-    imgs   = torch.stack([b[1] for b in batch])
-    labels = torch.stack([torch.tensor(b[2]) if not isinstance(b[2], torch.Tensor) else b[2] for b in batch])
-    return ids, imgs, labels, torch.zeros(len(batch))
 
-# ── Setup ─────────────────────────────────────────────────────────────────────
-MEAN, STD = [0.7406, 0.5331, 0.7059], [0.1491, 0.1864, 0.1301]
+# ── load datasets ─────────────────────────────────────────────────────────────
+print("Loading datasets...")
+pub_ds  = torch.load(PUB_PATH,  weights_only=False)
+priv_ds = torch.load(PRIV_PATH, weights_only=False)
+
+priv_ds.__class__ = TaskDataset
+
+MEAN = [0.7406, 0.5331, 0.7059]
+STD  = [0.1491, 0.1864, 0.1301]
 transform = transforms.Compose([
     transforms.Resize(32),
     transforms.Normalize(mean=MEAN, std=STD),
 ])
-
-print("Loading datasets...")
-pub_ds  = torch.load(PUB_PATH,  weights_only=False)
-priv_ds = torch.load(PRIV_PATH, weights_only=False)
 pub_ds.transform  = transform
 priv_ds.transform = transform
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Using device: {device}")
+gpu = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {gpu}")
 
-# ── Build & Load Target Model ─────────────────────────────────────────────────
-print("Loading target model...")
-target_model = resnet18(weights=None)
-target_model.conv1   = torch.nn.Conv2d(3, 64, 3, 1, 1, bias=False)
-target_model.maxpool = torch.nn.Identity()
-target_model.fc      = torch.nn.Linear(512, 9)
-target_model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
-target_model.eval().to(device)
+# ── model factory ─────────────────────────────────────────────────────────────
+def make_classifier():
+    net         = resnet18(weights=None)
+    net.conv1   = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+    net.maxpool = nn.Identity()
+    net.fc      = nn.Linear(512, 9)
+    return net.to(gpu)
 
-# Hook to extract 512-D features
-activations = {}
-def hook_fn(m, i, o):
-    activations['features'] = o.squeeze()
-target_model.avgpool.register_forward_hook(hook_fn)
+# ── scaled margin ─────────────────────────────────────────────────────────────
+def scaled_margin(raw_logits, targets):
+    z       = raw_logits / 2.0
+    correct = z.gather(1, targets.view(-1, 1)).squeeze(1)
+    mask    = torch.ones_like(z, dtype=torch.bool)
+    mask.scatter_(1, targets.view(-1, 1), False)
+    others  = z[mask].view(z.size(0), -1)
+    return correct - torch.logsumexp(others, dim=1)
 
-# ── Feature Extraction Engine ─────────────────────────────────────────────────
-def extract_ml_features(loader, is_public=True):
-    all_features = []
-    all_memberships = []
-    all_ids = []
-    
-    criterion = torch.nn.CrossEntropyLoss(reduction="none")
-    
+# ── collect margins from a loader ─────────────────────────────────────────────
+def collect_margins(net, loader):
+    net.eval()
+    out = []
     with torch.no_grad():
         for batch in loader:
-            ids, imgs, labels, mems = batch
-            imgs, labels = imgs.to(device), labels.to(device)
-            
-            logits = target_model(imgs)
-            probs = F.softmax(logits, dim=1)
-            
-            # Feature 1: Raw Loss
-            loss = criterion(logits, labels).cpu().numpy()
-            
-            # Feature 2: Entropy
-            entropy = -(probs * torch.log(probs + 1e-9)).sum(dim=1).cpu().numpy()
-            
-            # Feature 3: Max Probability (Confidence)
-            max_prob = probs.max(dim=1).values.cpu().numpy()
-            
-            # Feature 4: Top-2 Margin (Gap between best and second best guess)
-            sorted_probs, _ = torch.sort(probs, descending=True)
-            margin = (sorted_probs[:, 0] - sorted_probs[:, 1]).cpu().numpy()
-            
-            # Feature 5: L2 Norm of internal 512-D features
-            feats = activations['features']
-            feature_norm = feats.norm(p=2, dim=1).cpu().numpy()
-            
-            # Feature 6: Correctness (Did it guess right?)
-            is_correct = (logits.argmax(dim=1) == labels).float().cpu().numpy()
+            imgs   = batch[1].to(gpu)
+            labels = batch[2].to(gpu)
+            out.append(scaled_margin(net(imgs), labels).cpu())
+    return torch.cat(out).numpy()
 
-            # Stack into a matrix
-            batch_features = np.column_stack((loss, entropy, max_prob, margin, feature_norm, is_correct))
-            
-            all_features.append(batch_features)
-            all_memberships.extend(mems.tolist())
-            all_ids.extend(ids.tolist())
-            
-    return np.vstack(all_features), np.array(all_memberships), all_ids
+# ── Step 1: split pub non-members into reference-train and population-Z ───────
+print("Splitting pub non-members into reference-train and population-Z sets...")
 
-# ── Run Extraction ────────────────────────────────────────────────────────────
-print("\nExtracting features from Public Dataset...")
-pub_loader = DataLoader(pub_ds, batch_size=BATCH_SIZE, shuffle=False)
-X_pub, y_pub, pub_ids = extract_ml_features(pub_loader, is_public=True)
+membership_flags = np.array([pub_ds.membership[i] for i in range(len(pub_ds))])
+nonmem_positions = np.where(membership_flags == 0)[0]
 
-print("Extracting features from Private Dataset...")
-priv_loader = DataLoader(priv_ds, batch_size=BATCH_SIZE, shuffle=False, collate_fn=collate_drop_membership)
-X_priv, _, priv_ids = extract_ml_features(priv_loader, is_public=False)
+rng              = np.random.default_rng(seed=7)
+nonmem_positions = nonmem_positions[rng.permutation(len(nonmem_positions))]
 
-# ── Train Meta-Classifier ─────────────────────────────────────────────────────
-print("\nTraining Random Forest Meta-Classifier on Public Data...")
-# Using 500 trees and limited depth to prevent the attack itself from overfitting
-clf = RandomForestClassifier(n_estimators=500, max_depth=10, random_state=42, n_jobs=-1)
-clf.fit(X_pub, y_pub)
+n_pop           = len(nonmem_positions) // int(1 / POPULATION_FRAC)
+pop_positions   = nonmem_positions[-n_pop:]
+train_positions = nonmem_positions[:-n_pop]
 
-# Check feature importances
-importances = clf.feature_importances_
-feature_names = ['Loss', 'Entropy', 'Max Prob', 'Margin', 'Feature Norm', 'Correctness']
-print("\nFeature Importances:")
-for name, imp in zip(feature_names, importances):
-    print(f"  {name}: {imp:.4f}")
+print(f"  Reference training set : {len(train_positions)} samples")
+print(f"  Population Z set       : {len(pop_positions)} samples")
 
-# ── Evaluate on Pub Data ──────────────────────────────────────────────────────
-print("\nEvaluating Meta-Classifier...")
-pub_preds = clf.predict_proba(X_pub)[:, 1] # Probability of class 1 (Member)
-fpr, tpr, _ = roc_curve(y_pub, pub_preds)
-tpr_at_5fpr = tpr[fpr <= 0.05][-1]
+# ── Step 2: train reference models ───────────────────────────────────────────
+margins_on_priv = np.zeros((NUM_REFS, len(priv_ds)))
+margins_on_pop  = np.zeros((NUM_REFS, len(pop_positions)))
+margins_on_pub  = np.zeros((NUM_REFS, len(pub_ds)))
 
-print("="*50)
-print(f" TPR @ 5% FPR (Meta-Classifier): {tpr_at_5fpr:.4f}")
-print("="*50)
+ref_train_loader = DataLoader(
+    Subset(pub_ds, train_positions),
+    batch_size=BATCH, shuffle=True
+)
 
-# ── Save Submission ───────────────────────────────────────────────────────────
-print("\nPredicting on Private Data...")
-priv_preds = clf.predict_proba(X_priv)[:, 1]
+for r in range(NUM_REFS):
+    print(f"Training reference model {r+1}/{NUM_REFS}...")
 
-df = pd.DataFrame({"id": priv_ids, "score": priv_preds})
+    ref_net = make_classifier()
+    optim   = torch.optim.Adam(ref_net.parameters(), lr=LR)
+
+    ref_net.train()
+    for ep in range(TRAIN_EPOCHS):
+        for batch in ref_train_loader:
+            imgs, labels = batch[1].to(gpu), batch[2].to(gpu)
+            optim.zero_grad()
+            F.cross_entropy(ref_net(imgs), labels).backward()
+            optim.step()
+        if (ep + 1) % 10 == 0:
+            print(f"  epoch {ep+1}/{TRAIN_EPOCHS}")
+
+    margins_on_priv[r] = collect_margins(ref_net,
+        DataLoader(priv_ds, batch_size=BATCH, shuffle=False))
+
+    margins_on_pop[r] = collect_margins(ref_net,
+        DataLoader(Subset(pub_ds, pop_positions), batch_size=BATCH, shuffle=False))
+
+    margins_on_pub[r] = collect_margins(ref_net,
+        DataLoader(pub_ds, batch_size=BATCH, shuffle=False))
+
+    del ref_net
+    torch.cuda.empty_cache()
+
+ref_priv_avg = margins_on_priv.mean(axis=0)
+ref_pop_avg  = margins_on_pop.mean(axis=0)
+ref_pub_avg  = margins_on_pub.mean(axis=0)
+
+# ── Step 3: evaluate target model ────────────────────────────────────────────
+print("Loading target model...")
+target = make_classifier()
+target.load_state_dict(torch.load(MODEL_PATH, map_location=gpu))
+target.eval()
+
+priv_ids_list       = []
+target_priv_margins = []
+with torch.no_grad():
+    for batch in DataLoader(priv_ds, batch_size=BATCH, shuffle=False):
+        imgs, labels = batch[1].to(gpu), batch[2].to(gpu)
+        target_priv_margins.append(scaled_margin(target(imgs), labels).cpu())
+        priv_ids_list.extend(batch[0].tolist())
+target_priv_margins = torch.cat(target_priv_margins).numpy()
+
+target_pop_margins = collect_margins(target,
+    DataLoader(Subset(pub_ds, pop_positions), batch_size=BATCH, shuffle=False))
+
+pub_true_membership = []
+target_pub_margins  = []
+with torch.no_grad():
+    for batch in DataLoader(pub_ds, batch_size=BATCH, shuffle=False):
+        imgs, labels = batch[1].to(gpu), batch[2].to(gpu)
+        target_pub_margins.append(scaled_margin(target(imgs), labels).cpu())
+        pub_true_membership.extend(batch[3].tolist())
+target_pub_margins  = torch.cat(target_pub_margins).numpy()
+pub_true_membership = np.array(pub_true_membership)
+
+# ── Step 4: likelihood ratio scores ──────────────────────────────────────────
+print("Computing final MIA scores...")
+
+pop_llr  = target_pop_margins - ref_pop_avg
+null_mu  = pop_llr.mean()
+null_std = max(pop_llr.std(), 1e-6)
+
+priv_llr               = target_priv_margins - ref_priv_avg
+final_membership_scores = norm.cdf(priv_llr, loc=null_mu, scale=null_std)
+
+# ── local evaluation ──────────────────────────────────────────────────────────
+pub_llr         = target_pub_margins - ref_pub_avg
+pub_rmia_scores = norm.cdf(pub_llr, loc=null_mu, scale=null_std)
+
+fpr, tpr, _ = roc_curve(pub_true_membership, pub_rmia_scores)
+best_idx    = np.argmin(np.abs(fpr - 0.05))
+print(f"\nLocal TPR @ 5% FPR: {tpr[best_idx]:.4f}\n")
+
+# ── save CSV ──────────────────────────────────────────────────────────────────
+clean_ids = [str(i.item()) if torch.is_tensor(i) else str(i) for i in priv_ids_list]
+df = pd.DataFrame({
+    "id":    clean_ids,
+    "score": final_membership_scores
+})
 df.to_csv(OUTPUT_CSV, index=False)
-print(f"Saved scores to {OUTPUT_CSV} ({len(df)} rows)")
+print(f"Saved submission.csv ({len(df)} rows)")
 
 
 import sys
@@ -187,11 +247,12 @@ import requests
 from pathlib import Path
 import os
 api_key = os.getenv("API_KEY")
+print(api_key)
 # ── config ────────────────────────────────────────────────────────────────────
 BASE       = Path(__file__).parent
 OUTPUT_CSV = BASE / "submission.csv"
 BASE_URL   = "http://34.63.153.158"   # DO NOT CHANGE
-API_KEY    = api_key  
+API_KEY    = "2204ff1285794c2c680f6d968820b9ff"  
 TASK_ID    = "01-mia"                 # DO NOT CHANGE
 
 # ── submit ────────────────────────────────────────────────────────────────────
