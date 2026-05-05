@@ -8,7 +8,7 @@ print(api_key)
 BASE       = Path(__file__).parent
 OUTPUT_CSV = BASE / "submission.csv"
 BASE_URL   = "http://34.63.153.158"   # DO NOT CHANGE
-API_KEY    = "2204ff1285794c2c680f6d968820b9ff"  
+API_KEY    = api_key
 TASK_ID    = "01-mia"                 # DO NOT CHANGE
 
 # ── submit ────────────────────────────────────────────────────────────────────
